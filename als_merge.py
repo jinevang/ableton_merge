@@ -29,7 +29,6 @@ Not handled yet (these fall back to a whole-track prompt): take lanes, session
 
 Environment variables:
     ABLETON_MERGE_DEFAULT=o|i|n   answer every prompt automatically
-    ABLETON_MERGE_LABEL=name      suffix for "new track" copies (default "incoming")
 """
 import copy
 import gzip
@@ -40,7 +39,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-LABEL = os.environ.get("ABLETON_MERGE_LABEL", "incoming")
+LABEL = "incoming"
 CLIP_TAGS = ("AudioClip", "MidiClip")
 
 # Set-level elements that Live rewrites on every save (playhead, selection, view
@@ -81,13 +80,16 @@ class Abort(Exception):
 # Reading / writing .als files
 # --------------------------------------------------------------------------
 
-def read_set(path):
-    with open(path, "rb") as f:
-        raw = f.read()
+def parse_bytes(raw):
     gz = raw[:2] == b"\x1f\x8b"
     if gz:
         raw = gzip.decompress(raw)
     return ET.fromstring(raw), gz
+
+
+def read_set(path):
+    with open(path, "rb") as f:
+        return parse_bytes(f.read())
 
 
 def write_set(root, path, gz):
@@ -408,6 +410,18 @@ def say(msg=""):
     sys.stderr.flush()
 
 
+def open_terminal():
+    """Return (read, write) handles for the user's terminal.
+    macOS/Linux use /dev/tty. On Windows we fall back to the console devices
+    (CONIN$ / CONOUT$); that path has not been tested on a real Windows machine."""
+    try:
+        return open("/dev/tty", "r"), open("/dev/tty", "w")
+    except OSError:
+        if os.name != "nt":
+            raise
+    return open("CONIN$", "r"), open("CONOUT$", "w")
+
+
 def make_chooser():
     default = os.environ.get("ABLETON_MERGE_DEFAULT", "").lower()
     state = {"tty": None}
@@ -423,10 +437,10 @@ def make_chooser():
             return default
         if state["tty"] is None:
             try:
-                state["tty"] = (open("/dev/tty", "r"), open("/dev/tty", "w"))
+                state["tty"] = open_terminal()
             except OSError:
-                raise Abort("no terminal available for prompts "
-                            "(set ABLETON_MERGE_DEFAULT=o|i|n to skip them)")
+                raise Abort("no terminal available for prompts. On Windows, run Git from WSL, "
+                            "or set ABLETON_MERGE_DEFAULT=o|i|n to answer every prompt automatically")
         tty_in, tty_out = state["tty"]
         for k in "oin":
             if k in allowed:
@@ -851,6 +865,113 @@ def git(*args):
                           capture_output=True, text=True).stdout.strip()
 
 
+# --------------------------------------------------------------------------
+# Samples stored outside the project folder
+# --------------------------------------------------------------------------
+
+def _norm(path):
+    p = (path or "").replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", p):          # C:/Users/... -> /mnt/c/Users/... (WSL view)
+        p = "/mnt/" + p[0].lower() + p[2:]
+    return p.rstrip("/").lower()
+
+
+def external_refs(root, project_dir=None, strict=False):
+    """Samples this set points to that a collaborator won't have.
+    strict=True also compares each sample's saved absolute path with the project folder,
+    which is only meaningful on the computer where the set was saved."""
+    found, seen = [], set()
+    for sr in root.iter("SampleRef"):
+        fr = sr.find("FileRef")
+        if fr is None:
+            continue
+        rp, ap, nm = fr.find("RelativePath"), fr.find("Path"), fr.find("Name")
+        rel = rp.get("Value", "") if rp is not None else ""
+        ab = ap.get("Value", "") if ap is not None else ""
+        name = (nm.get("Value") if nm is not None else "") or os.path.basename(rel or ab)
+        reln, abn = rel.replace("\\", "/"), _norm(ab)
+        if "core library" in abn or "/app-resources/" in abn:
+            continue                          # ships with Live
+        reason = None
+        if reln.startswith("../") or reln == "..":
+            reason = "outside the project folder"
+        elif "/user library/" in abn:
+            reason = "in your Live User Library"
+        elif strict and abn and project_dir and not abn.startswith(_norm(project_dir) + "/"):
+            reason = "outside the project folder"
+        key = (abn or reln)
+        if reason and key not in seen:
+            seen.add(key)
+            found.append((name, ab or rel, reason))
+    return found
+
+
+def report_external(label, refs, limit=6):
+    if not refs:
+        return False
+    say("")
+    say("als_merge: %s has %d sample(s) stored outside the project folder:" % (label, len(refs)))
+    for name, where, reason in refs[:limit]:
+        say("  - %s (%s)" % (name, reason))
+    if len(refs) > limit:
+        say("  ... and %d more" % (len(refs) - limit))
+    say("Your collaborator won't have these files. In Live, choose File > Collect All and Save,")
+    say("then commit the new files in the project's Samples folder.")
+    return True
+
+
+def check(args):
+    """als_merge.py check [--staged] [file.als ...]"""
+    strict_block = os.environ.get("ABLETON_CHECK_STRICT", "") == "1"
+    problems = False
+    jobs = []
+    try:
+        if "--staged" in args:
+            top = git("rev-parse", "--show-toplevel")
+            raw = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+                                 capture_output=True, check=True).stdout.decode("utf-8", "replace")
+            for name in [n for n in raw.split("\0") if n.lower().endswith(".als")]:
+                blob = subprocess.run(["git", "show", ":" + name], capture_output=True, check=True).stdout
+                jobs.append((name, blob, os.path.dirname(os.path.join(top, name))))
+        for f in [a for a in args if not a.startswith("--")]:
+            with open(f, "rb") as fh:
+                jobs.append((f, fh.read(), os.path.dirname(os.path.abspath(f))))
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError) as e:
+        say("als_merge check: %s" % e)
+        return 1
+    for label, blob, project_dir in jobs:
+        try:
+            root, _ = parse_bytes(blob)
+        except Exception as e:
+            say("als_merge check: could not read %s (%s)" % (label, e))
+            continue
+        if report_external(label, external_refs(root, project_dir, strict=True)):
+            problems = True
+    if not jobs:
+        say("als_merge check: no .als files to check")
+    elif not problems:
+        say("als_merge check: all samples are inside the project folder")
+    return 1 if (problems and strict_block) else 0
+
+
+HOOK_MARK = "# installed by als_merge.py"
+
+
+def install_hook(py, script):
+    try:
+        hook = os.path.abspath(git("rev-parse", "--git-path", "hooks/pre-commit"))
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "skipped (could not find .git/hooks)"
+    if os.path.exists(hook) and HOOK_MARK not in open(hook).read():
+        return "skipped (a pre-commit hook already exists; add: \"%s\" \"%s\" check --staged)" % (py, script)
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    with open(hook, "w") as f:
+        f.write('#!/bin/sh\n%s: warns about samples outside the project folder\n'
+                '"%s" "%s" check --staged\n' % (HOOK_MARK, py, script))
+    os.chmod(hook, 0o755)
+    return "installed"
+
+
 def install():
     try:
         top = git("rev-parse", "--show-toplevel")
@@ -859,6 +980,8 @@ def install():
         return 1
     script = os.path.abspath(__file__)
     py = sys.executable or "python3"
+    if os.name == "nt":   # Git runs the driver through a POSIX shell, so use forward slashes
+        script, py = script.replace("\\", "/"), py.replace("\\", "/")
     git("config", "merge.ableton.name", "Ableton Live set (track-level merge)")
     git("config", "merge.ableton.driver", '"%s" "%s" %%O %%A %%B %%P' % (py, script))
     attrs = os.path.join(top, ".gitattributes")
@@ -869,17 +992,27 @@ def install():
             if existing and not existing.endswith("\n"):
                 f.write("\n")
             f.write(line + "\n")
+    hook_result = install_hook(py, script)
     say("Installed for this repo.")
     say("  merge driver: %s" % script)
+    say("  pre-commit sample check: %s" % hook_result)
     say("  .gitattributes: %s" % line)
     say("Commit .gitattributes so your collaborator gets it too. They must run")
-    say("`python3 als_merge.py install` on their machine as well (git config is local).")
+    say("`python3 als_merge.py install` (Windows: `python als_merge.py install`) on their machine")
+    say("as well (git config is local).")
     return 0
 
 
 def main(argv):
+    for stream in (sys.stdout, sys.stderr):   # avoid crashes on consoles with limited encodings
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     if len(argv) >= 2 and argv[1] == "install":
         return install()
+    if len(argv) >= 2 and argv[1] == "check":
+        return check(argv[2:])
     if len(argv) < 4:
         say(__doc__)
         return 2
@@ -896,6 +1029,7 @@ def main(argv):
         say("als_merge: could not merge automatically (%s)." % e)
         return 1
     write_set(merged, ours_p, gz)
+    report_external(argv[4] if len(argv) > 4 else ours_p, external_refs(merged, None, strict=False))
     say("")
     say("als_merge: merged %s" % (argv[4] if len(argv) > 4 else ours_p))
     for n in notes:
